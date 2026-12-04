@@ -135,9 +135,10 @@ export default function Attendance({ currentUser }) {
   }, [currentUser]);
 
   const filteredEvents = useMemo(() => {
-    if (!selectedCenter) return events;
-    return events.filter((ev) => ev.center_id === selectedCenter);
-  }, [events, selectedCenter]);
+  if (!selectedCenter) return events;
+  const matching = events.filter((ev) => ev.center_id === selectedCenter);
+  return matching.length > 0 ? matching : events;
+}, [events, selectedCenter]);
 
   function stopCamera() {
     setIsScanning(false);
