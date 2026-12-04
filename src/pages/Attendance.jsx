@@ -1,31 +1,58 @@
-import React, { useEffect, useRef, useState } from "react";
-import { supabase } from "../lib/supabaseClient";
-import {
-  loadFaceModels,
-  buildFaceMatcher,
-  matchFaceInVideo,
-  playSuccessBeep,
-} from "../utils/faceEngine";
-import CameraBox from "../components/CameraBox";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import * as faceapi from "@vladmandic/face-api";
+import { supabase } from "../supabaseClient";
+import { buildFaceMatcher, loadFaceModels } from "../utils/faceEngine";
 
-const COOLDOWN_MS = 15000; // १५ सेकंद प्रति व्यक्ती कूलडाउन
+const SCAN_INTERVAL_MS = 300; // दर 300ms ला 1 स्कॅन
+const MATCH_COOLDOWN_MS = 5000; // एकाच व्यक्तीसाठी 5 सेकंद कूलडाउन
+
+function getTodayDateKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function dataUrlToBlob(dataUrl) {
+  const arr = dataUrl.split(",");
+  const mimeMatch = arr[0].match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+  const bstr = atob(arr[1]);
+  let n = bstr.length;
+  const u8arr = new Uint8Array(n);
+  while (n--) {
+    u8arr[n] = bstr.charCodeAt(n);
+  }
+  return new Blob([u8arr], { type: mime });
+}
 
 export default function Attendance({ currentUser }) {
-  const videoRef = useRef(null);
-  const matcherRef = useRef(null);
-  const registrantsMapRef = useRef(new Map());
-  const lastMarkedRef = useRef(new Map());
-  const scanningRef = useRef(false);
-
   const [centers, setCenters] = useState([]);
   const [events, setEvents] = useState([]);
   const [selectedCenter, setSelectedCenter] = useState("");
   const [selectedEvent, setSelectedEvent] = useState("");
   const [gateName, setGateName] = useState("Gate 1");
-  const [captureSnapshot, setCaptureSnapshot] = useState(true);
-  const [isActive, setIsActive] = useState(false);
-  const [lastBanner, setLastBanner] = useState(null);
-  const [countToday, setCountToday] = useState(0);
+  const [saveSnapshot, setSaveSnapshot] = useState(false);
+
+  const [modelsReady, setModelsReady] = useState(false);
+  const [modelStatusText, setModelStatusText] = useState(
+    "मॉडेल्स लोड होत आहेत..."
+  );
+  const [isScanning, setIsScanning] = useState(false);
+  const [cameraError, setCameraError] = useState("");
+  const [markedCount, setMarkedCount] = useState(0);
+  const [recentMarks, setRecentMarks] = useState([]);
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const registrantsMapRef = useRef(new Map());
+  const matcherRef = useRef(null);
+  const isDetectingRef = useRef(false);
+  const recentMatchMapRef = useRef(new Map());
+  const markedTodaySetRef = useRef(new Set());
+  const latestDetectionsRef = useRef([]);
 
   useEffect(() => {
     let active = true;
@@ -33,7 +60,7 @@ export default function Attendance({ currentUser }) {
     async function initData() {
       try {
         const [{ data: centerList }, { data: eventList }] = await Promise.all([
-          supabase.from("centers").select("*").order("name"),
+          supabase.from("centers").select("*").order("name", { ascending: true }),
           supabase
             .from("events")
             .select("*")
@@ -58,29 +85,46 @@ export default function Attendance({ currentUser }) {
             (assigns || []).map((a) => a.event_id).filter(Boolean)
           );
 
+          const filteredCenters = (centerList || []).filter((c) =>
+            allowedCenterIds.has(c.id)
+          );
           const filteredEvents = (eventList || []).filter(
             (ev) =>
               allowedEventIds.has(ev.id) || allowedCenterIds.has(ev.center_id)
           );
 
-          setCenters((centerList || []).filter((c) => allowedCenterIds.has(c.id)));
+          setCenters(filteredCenters);
           setEvents(filteredEvents);
+
+          if (filteredCenters.length === 1) {
+            setSelectedCenter(filteredCenters[0].id);
+          }
         }
       } catch (err) {
         console.error("Failed to load centers/events:", err);
       }
 
       try {
+        setModelStatusText("मॉडेल्स लोड होत आहेत...");
         await loadFaceModels();
-        const { data: regList } = await supabase.from("registrants").select("*");
+
+        const { data: regList, error: regErr } = await supabase
+          .from("registrants")
+          .select("*");
+        if (regErr) throw regErr;
+
         if (!active) return;
 
         const map = new Map();
         (regList || []).forEach((r) => map.set(r.id, r));
         registrantsMapRef.current = map;
         matcherRef.current = buildFaceMatcher(regList || []);
+        setModelsReady(true);
+        setModelStatusText("AI मॉडेल्स तयार");
       } catch (err) {
+        if (!active) return;
         console.error("Failed to load face models/registrants:", err);
+        setModelStatusText("मॉडेल लोड करताना त्रुटी");
       }
     }
 
@@ -90,95 +134,322 @@ export default function Attendance({ currentUser }) {
     };
   }, [currentUser]);
 
+  const filteredEvents = useMemo(() => {
+    if (!selectedCenter) return events;
+    return events.filter((ev) => ev.center_id === selectedCenter);
+  }, [events, selectedCenter]);
+
+  function stopCamera() {
+    setIsScanning(false);
+    latestDetectionsRef.current = [];
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext("2d");
+      ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }
+
   useEffect(() => {
-    if (!isActive) return;
+    return () => {
+      stopCamera();
+    };
+  }, []);
 
-    const interval = setInterval(async () => {
-      if (scanningRef.current || !videoRef.current || !matcherRef.current) return;
-      if (videoRef.current.readyState < 2) return;
+  async function handleStartAttendance() {
+    setCameraError("");
 
-      scanningRef.current = true;
+    if (!selectedCenter) {
+      setCameraError("कृपया आधी Center निवडा.");
+      return;
+    }
+    if (!modelsReady) {
+      setCameraError("कृपया AI मॉडेल्स तयार होईपर्यंत प्रतीक्षा करा.");
+      return;
+    }
+
+    try {
+      stopCamera();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+        audio: false,
+      });
+
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+
+      markedTodaySetRef.current.clear();
+      setMarkedCount(0);
+      setIsScanning(true);
+    } catch (err) {
+      console.error("Camera start error:", err);
+      setCameraError(
+        "कॅमेरा सुरू करता आला नाही. कृपया ब्राउझर कॅमेरा परवानगी व HTTPS तपासा."
+      );
+    }
+  }
+
+  async function uploadSnapshotIfEnabled(registrantId) {
+    if (!saveSnapshot || !videoRef.current) return "";
+
+    const tempCanvas = document.createElement("canvas");
+    tempCanvas.width = videoRef.current.videoWidth || 640;
+    tempCanvas.height = videoRef.current.videoHeight || 480;
+    const ctx = tempCanvas.getContext("2d");
+    ctx.drawImage(videoRef.current, 0, 0, tempCanvas.width, tempCanvas.height);
+
+    const dataUrl = tempCanvas.toDataURL("image/jpeg", 0.75);
+    const blob = dataUrlToBlob(dataUrl);
+    const filePath = `logs/${getTodayDateKey()}/${registrantId}_${Date.now()}.jpg`;
+
+    const { error: upErr } = await supabase.storage
+      .from("attendance-photos")
+      .upload(filePath, blob, {
+        contentType: "image/jpeg",
+        upsert: false,
+      });
+
+    if (upErr) {
+      console.error("Snapshot upload error:", upErr);
+      return "";
+    }
+
+    const { data: pubData } = supabase.storage
+      .from("attendance-photos")
+      .getPublicUrl(filePath);
+
+    return pubData?.publicUrl || "";
+  }
+
+  async function handleMarkAttendance(registrant, detection, distance) {
+    const todayKey = getTodayDateKey();
+    const dedupKey = `${todayKey}__${registrant.id}__${selectedCenter}__${selectedEvent || "none"}`;
+
+    if (markedTodaySetRef.current.has(dedupKey)) {
+      return;
+    }
+    markedTodaySetRef.current.add(dedupKey);
+
+    try {
+      const photoUrl = saveSnapshot
+        ? await uploadSnapshotIfEnabled(registrant.id)
+        : registrant.photo_url || registrant.avatar_url || "";
+
+      const nowIso = new Date().toISOString();
+      const confidenceVal =
+        typeof distance === "number"
+          ? Math.max(0, Math.min(1, Number((1 - distance).toFixed(2))))
+          : null;
+
+      const payload = {
+        registrant_id: registrant.id,
+        reg_no: registrant.reg_no || null,
+        full_name: registrant.full_name || null,
+        role_title: registrant.role_title || registrant.role || null,
+        mobile: registrant.mobile || null,
+        center_id: selectedCenter || null,
+        event_id: selectedEvent || null,
+        gate: gateName || "Gate 1",
+        photo_url: photoUrl || null,
+        confidence: confidenceVal,
+        marked_at: nowIso,
+      };
+
+      const { error: insErr } = await supabase
+        .from("attendance_logs")
+        .insert(payload);
+
+      if (insErr) throw insErr;
+
+      setMarkedCount((prev) => prev + 1);
+      setRecentMarks((prev) => [
+        {
+          id: `${registrant.id}-${Date.now()}`,
+          fullName: registrant.full_name,
+          regNo: registrant.reg_no,
+          gate: gateName || "Gate 1",
+          time: new Date().toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          }),
+        },
+        ...prev.slice(0, 4),
+      ]);
+    } catch (err) {
+      markedTodaySetRef.current.delete(dedupKey);
+      console.error("Failed to mark attendance:", err);
+    }
+  }
+
+  // ठरविक इंटरव्हलवर (300ms) फेस डिटेक्शन व मॅचिंग
+  useEffect(() => {
+    if (!isScanning || !modelsReady || !videoRef.current) return;
+
+    const detectorOptions = new faceapi.SsdMobilenetv1Options({
+      minConfidence: 0.5,
+      maxResults: 5,
+    });
+
+    const intervalId = setInterval(async () => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || isDetectingRef.current) return;
+
+      isDetectingRef.current = true;
       try {
-        const match = await matchFaceInVideo(videoRef.current, matcherRef.current);
-        if (match) {
-          const now = Date.now();
-          const prevTime = lastMarkedRef.current.get(match.registrantId) || 0;
-          if (now - prevTime < COOLDOWN_MS) {
-            scanningRef.current = false;
-            return;
-          }
+        const detections = await faceapi
+          .detectAllFaces(video, detectorOptions)
+          .withFaceLandmarks()
+          .withFaceDescriptors();
 
-          lastMarkedRef.current.set(match.registrantId, now);
-          const person = registrantsMapRef.current.get(match.registrantId);
-          if (!person) return;
+        const matcher = matcherRef.current;
+        const now = Date.now();
+        const annotated = [];
 
-          let snapshotUrl = null;
-          if (captureSnapshot) {
-            const snapCanvas = document.createElement("canvas");
-            snapCanvas.width = 320;
-            snapCanvas.height = 240;
-            snapCanvas.getContext("2d").drawImage(videoRef.current, 0, 0, 320, 240);
-            const blob = await new Promise((res) =>
-              snapCanvas.toBlob(res, "image/jpeg", 0.7)
-            );
-            const path = `logs/${person.reg_number}_${now}.jpg`;
-            const { error: upErr } = await supabase.storage
-              .from("attendance-photos")
-              .upload(path, blob, { contentType: "image/jpeg" });
-            if (!upErr) {
-              snapshotUrl = supabase.storage
-                .from("attendance-photos")
-                .getPublicUrl(path).data.publicUrl;
+        for (const det of detections) {
+          let label = "अज्ञात (Unknown)";
+          let color = "#ef4444";
+
+          if (matcher) {
+            const bestMatch = matcher.findBestMatch(det.descriptor);
+            if (bestMatch.label !== "unknown" && bestMatch.distance < 0.55) {
+              const matchedRegistrant = registrantsMapRef.current.get(
+                bestMatch.label
+              );
+              if (matchedRegistrant) {
+                label = `${matchedRegistrant.full_name} (${matchedRegistrant.reg_no || ""})`;
+                color = "#16a34a";
+
+                const lastSeen =
+                  recentMatchMapRef.current.get(matchedRegistrant.id) || 0;
+                if (now - lastSeen > MATCH_COOLDOWN_MS) {
+                  recentMatchMapRef.current.set(matchedRegistrant.id, now);
+                  await handleMarkAttendance(
+                    matchedRegistrant,
+                    det,
+                    bestMatch.distance
+                  );
+                }
+              }
             }
           }
 
-          const markedAtIso = new Date().toISOString();
-          const { error: insErr } = await supabase.from("attendance_logs").insert([
-            {
-              registrant_id: person.id,
-              center_id: selectedCenter || null,
-              event_id: selectedEvent || null,
-              gate_name: gateName.trim() || "Gate 1",
-              captured_photo_url: snapshotUrl || person.photo_url,
-              marked_at: markedAtIso,
-            },
-          ]);
-
-          if (!insErr) {
-            playSuccessBeep();
-            setCountToday((c) => c + 1);
-            setLastBanner({
-              person,
-              gate: gateName,
-              time: new Date(markedAtIso).toLocaleTimeString(),
-            });
-          }
+          annotated.push({
+            box: det.detection.box,
+            label,
+            color,
+          });
         }
-      } finally {
-        scanningRef.current = false;
-      }
-    }, 900);
 
-    return () => clearInterval(interval);
-  }, [isActive, selectedCenter, selectedEvent, gateName, captureSnapshot]);
+        latestDetectionsRef.current = annotated;
+      } catch (err) {
+        console.error("Face detection loop error:", err);
+      } finally {
+        isDetectingRef.current = false;
+      }
+    }, SCAN_INTERVAL_MS);
+
+    return () => {
+      clearInterval(intervalId);
+      isDetectingRef.current = false;
+    };
+  }, [isScanning, modelsReady, selectedCenter, selectedEvent, gateName, saveSnapshot]);
+
+  // स्मूथ कॅनव्हास ओव्हरले ड्रॉइंग
+  useEffect(() => {
+    if (!isScanning) return;
+    let rafId;
+
+    const drawOverlay = () => {
+      const canvas = canvasRef.current;
+      const video = videoRef.current;
+      if (canvas && video && video.videoWidth) {
+        if (
+          canvas.width !== video.videoWidth ||
+          canvas.height !== video.videoHeight
+        ) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        for (const item of latestDetectionsRef.current) {
+          const { x, y, width, height } = item.box;
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = item.color;
+          ctx.strokeRect(x, y, width, height);
+
+          ctx.font = "bold 14px sans-serif";
+          const textW = ctx.measureText(item.label).width;
+          const labelY = Math.max(0, y - 24);
+          ctx.fillStyle = item.color;
+          ctx.fillRect(x, labelY, textW + 14, 24);
+
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(item.label, x + 7, labelY + 16);
+        }
+      }
+      rafId = requestAnimationFrame(drawOverlay);
+    };
+
+    rafId = requestAnimationFrame(drawOverlay);
+    return () => cancelAnimationFrame(rafId);
+  }, [isScanning]);
 
   return (
-    <div className="max-w-4xl mx-auto p-4 space-y-6">
-      <div className="bg-white p-6 rounded-xl shadow border space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h1 className="text-xl font-bold">लाइव्ह कॅमेरा अटेंडन्स</h1>
-          <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-sm font-semibold">
-            नोंदी: {countToday}
-          </span>
+    <div className="mx-auto max-w-4xl space-y-5 p-4 pb-24">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
+            लाइव्ह कॅमेरा अटेंडन्स
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Center, Event आणि Gate निवडून कॅमेरा स्कॅनिंग सुरू करा
+          </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`rounded-full px-3 py-1 text-xs font-semibold ${
+              modelsReady
+                ? "bg-emerald-100 text-emerald-800"
+                : "bg-amber-100 text-amber-800"
+            }`}
+          >
+            {modelStatusText}
+          </span>
+          <span className="rounded-full bg-emerald-50 px-3.5 py-1.5 text-sm font-semibold text-emerald-700">
+            नोंदी: {markedCount}
+          </span>
+        </div>
+      </div>
+
+      <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div>
-            <label className="block text-sm font-medium mb-1">Center निवडा</label>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">
+              Center निवडा
+            </label>
             <select
               value={selectedCenter}
-              onChange={(e) => setSelectedCenter(e.target.value)}
-              className="w-full border rounded-lg px-3 py-2"
+              onChange={(e) => {
+                setSelectedCenter(e.target.value);
+                setSelectedEvent("");
+              }}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             >
               <option value="">-- Center --</option>
               {centers.map((c) => (
@@ -190,74 +461,104 @@ export default function Attendance({ currentUser }) {
           </div>
 
           <div>
-            <label className="block text-sm font-medium mb-1">Event निवडा</label>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">
+              Event निवडा
+            </label>
             <select
               value={selectedEvent}
               onChange={(e) => setSelectedEvent(e.target.value)}
-              className="w-full border rounded-lg px-3 py-2"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             >
               <option value="">-- Event --</option>
-              {events.map((ev) => (
+              {filteredEvents.map((ev) => (
                 <option key={ev.id} value={ev.id}>
-                  {ev.title}
+                  {ev.name}
                 </option>
               ))}
             </select>
           </div>
 
           <div>
-            <label className="block text-sm font-medium mb-1">Gate / काउंटर</label>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">
+              Gate / काउंटर
+            </label>
             <input
               type="text"
               value={gateName}
               onChange={(e) => setGateName(e.target.value)}
-              className="w-full border rounded-lg px-3 py-2"
-              placeholder="उदा. Gate 1"
+              placeholder="Gate 1"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={captureSnapshot}
-              onChange={(e) => setCaptureSnapshot(e.target.checked)}
-            />
-            अटेंडन्स वेळी फोटो सेव्ह करा (गर्दीच्या वेळी बंद केल्यास वेग वाढतो)
-          </label>
+        <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 p-3 text-sm text-slate-700">
+          <input
+            type="checkbox"
+            checked={saveSnapshot}
+            onChange={(e) => setSaveSnapshot(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+          />
+          अटेंडन्स वेळी नवीन फोटो सेव्ह करा (बंद असल्यास रजिस्ट्रेशन फोटो वापरला जातो व स्टोरेज वाचते)
+        </label>
 
-          <button
-            type="button"
-            onClick={() => setIsActive((prev) => !prev)}
-            className={`px-5 py-2 rounded-lg text-white font-semibold ${
-              isActive ? "bg-red-600 hover:bg-red-700" : "bg-blue-600 hover:bg-blue-700"
-            }`}
-          >
-            {isActive ? "स्कॅनिंग थांबवा" : "अटेंडन्स सुरू करा"}
-          </button>
-        </div>
-
-        {lastBanner && (
-          <div className="p-4 rounded-xl bg-green-50 border border-green-300 flex items-center gap-4">
-            <img
-              src={lastBanner.person.photo_url}
-              alt={lastBanner.person.full_name}
-              className="w-16 h-16 rounded-full object-cover border"
-            />
-            <div>
-              <div className="font-bold text-green-900 text-lg">
-                {lastBanner.person.full_name} ({lastBanner.person.reg_number})
-              </div>
-              <div className="text-sm text-green-800">
-                रोल: {lastBanner.person.designation} | Gate: {lastBanner.gate} | वेळ:{" "}
-                {lastBanner.time}
-              </div>
-            </div>
+        {cameraError && (
+          <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-medium text-red-700">
+            {cameraError}
           </div>
         )}
 
-        <CameraBox videoRef={videoRef} />
+        <div className="flex flex-wrap gap-3">
+          {!isScanning ? (
+            <button
+              type="button"
+              onClick={handleStartAttendance}
+              disabled={!modelsReady}
+              className="w-full rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              अटेंडन्स सुरू करा
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={stopCamera}
+              className="w-full rounded-xl bg-rose-600 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-700"
+            >
+              कॅमेरा बंद करा
+            </button>
+          )}
+        </div>
+
+        <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-slate-950">
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            className="h-auto w-full object-cover"
+          />
+          <canvas
+            ref={canvasRef}
+            className="pointer-events-none absolute inset-0 h-full w-full"
+          />
+        </div>
+
+        {recentMarks.length > 0 && (
+          <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5">
+            <div className="text-xs font-bold text-emerald-900">
+              ताज्या नोंदी:
+            </div>
+            <div className="space-y-1 text-xs text-emerald-800">
+              {recentMarks.map((m) => (
+                <div key={m.id} className="flex justify-between">
+                  <span>
+                    <strong>{m.fullName}</strong> ({m.regNo || "-"}) — {m.gate}
+                  </span>
+                  <span>{m.time}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
