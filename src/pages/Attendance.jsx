@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as faceapi from "@vladmandic/face-api";
-import { supabase } from "../supabaseClient";
+import { supabase } from "../lib/supabaseClient";
 import { buildFaceMatcher, loadFaceModels } from "../utils/faceEngine";
 
 const SCAN_INTERVAL_MS = 300; // दर 300ms ला 1 स्कॅन
