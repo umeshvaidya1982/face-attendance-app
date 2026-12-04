@@ -253,7 +253,7 @@ export default function Reports({ currentUser }) {
       const eventObj = eventsMap.get(log.event_id) || {};
 
       const displayPhoto =
-        log.photo_url || reg.photo_url || reg.avatar_url || "";
+  log.captured_photo_url || log.photo_url || reg.photo_url || reg.avatar_url || "";
 
       baseList.push({
         id: log.id,
@@ -266,7 +266,7 @@ export default function Reports({ currentUser }) {
         mobile: log.mobile || reg.mobile || "-",
         centerName: centerObj.name || log.center_name || "-",
         eventName: eventObj.name || log.event_name || "-",
-        gate: log.gate || log.gate_name || "Gate 1",
+        gate: log.gate_name || log.gate || "Gate 1",
         confidence:
           typeof log.confidence === "number"
             ? `${Math.round(log.confidence * 100)}%`

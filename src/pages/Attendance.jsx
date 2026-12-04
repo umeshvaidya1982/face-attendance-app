@@ -233,7 +233,7 @@ export default function Attendance({ currentUser }) {
     return pubData?.publicUrl || "";
   }
 
-  async function handleMarkAttendance(registrant, detection, distance) {
+  async function handleMarkAttendance(registrant) {
     const todayKey = getTodayDateKey();
     const dedupKey = `${todayKey}__${registrant.id}__${selectedCenter}__${selectedEvent || "none"}`;
 
@@ -248,22 +248,13 @@ export default function Attendance({ currentUser }) {
         : registrant.photo_url || registrant.avatar_url || "";
 
       const nowIso = new Date().toISOString();
-      const confidenceVal =
-        typeof distance === "number"
-          ? Math.max(0, Math.min(1, Number((1 - distance).toFixed(2))))
-          : null;
 
       const payload = {
         registrant_id: registrant.id,
-        reg_no: registrant.reg_no || null,
-        full_name: registrant.full_name || null,
-        role_title: registrant.role_title || registrant.role || null,
-        mobile: registrant.mobile || null,
         center_id: selectedCenter || null,
         event_id: selectedEvent || null,
-        gate: gateName || "Gate 1",
-        photo_url: photoUrl || null,
-        confidence: confidenceVal,
+        gate_name: gateName || "Gate 1",
+        captured_photo_url: photoUrl || null,
         marked_at: nowIso,
       };
 
@@ -293,6 +284,7 @@ export default function Attendance({ currentUser }) {
       console.error("Failed to mark attendance:", err);
     }
   }
+
 
   // ठरविक इंटरव्हलवर (300ms) फेस डिटेक्शन व मॅचिंग
   useEffect(() => {
