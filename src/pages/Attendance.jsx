@@ -47,12 +47,49 @@ export default function Attendance({ currentUser }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
+  const audioCtxRef = useRef(null);
   const registrantsMapRef = useRef(new Map());
   const matcherRef = useRef(null);
   const isDetectingRef = useRef(false);
   const recentMatchMapRef = useRef(new Map());
   const markedTodaySetRef = useRef(new Set());
   const latestDetectionsRef = useRef([]);
+
+  function playBeep(frequency = 920, durationMs = 180) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        ctx.resume();
+      }
+
+      const oscillator = ctx.createOscillator();
+      const gainNode = ctx.createGain();
+
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(frequency, ctx.currentTime);
+
+      gainNode.gain.setValueAtTime(0.25, ctx.currentTime);
+      gainNode.gain.exponentialRampToValueAtTime(
+        0.001,
+        ctx.currentTime + durationMs / 1000
+      );
+
+      oscillator.connect(gainNode);
+      gainNode.connect(ctx.destination);
+
+      oscillator.start();
+      oscillator.stop(ctx.currentTime + durationMs / 1000);
+    } catch (err) {
+      console.warn("Beep sound blocked or unsupported:", err);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -135,10 +172,10 @@ export default function Attendance({ currentUser }) {
   }, [currentUser]);
 
   const filteredEvents = useMemo(() => {
-  if (!selectedCenter) return events;
-  const matching = events.filter((ev) => ev.center_id === selectedCenter);
-  return matching.length > 0 ? matching : events;
-}, [events, selectedCenter]);
+    if (!selectedCenter) return events;
+    const matching = events.filter((ev) => ev.center_id === selectedCenter);
+    return matching.length > 0 ? matching : events;
+  }, [events, selectedCenter]);
 
   function stopCamera() {
     setIsScanning(false);
@@ -175,6 +212,16 @@ export default function Attendance({ currentUser }) {
     }
 
     try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        if (!audioCtxRef.current) {
+          audioCtxRef.current = new AudioCtx();
+        }
+        if (audioCtxRef.current.state === "suspended") {
+          await audioCtxRef.current.resume();
+        }
+      }
+
       stopCamera();
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -265,6 +312,8 @@ export default function Attendance({ currentUser }) {
 
       if (insErr) throw insErr;
 
+      playBeep(920, 180);
+
       setMarkedCount((prev) => prev + 1);
       setRecentMarks((prev) => [
         {
@@ -286,8 +335,6 @@ export default function Attendance({ currentUser }) {
     }
   }
 
-
-  // ठरविक इंटरव्हलवर (300ms) फेस डिटेक्शन व मॅचिंग
   useEffect(() => {
     if (!isScanning || !modelsReady || !videoRef.current) return;
 
@@ -322,18 +369,16 @@ export default function Attendance({ currentUser }) {
                 bestMatch.label
               );
               if (matchedRegistrant) {
-                label = `${matchedRegistrant.full_name} (${matchedRegistrant.reg_no || ""})`;
+                label = matchedRegistrant.reg_no
+                  ? `${matchedRegistrant.full_name} (${matchedRegistrant.reg_no})`
+                  : matchedRegistrant.full_name;
                 color = "#16a34a";
 
                 const lastSeen =
                   recentMatchMapRef.current.get(matchedRegistrant.id) || 0;
                 if (now - lastSeen > MATCH_COOLDOWN_MS) {
                   recentMatchMapRef.current.set(matchedRegistrant.id, now);
-                  await handleMarkAttendance(
-                    matchedRegistrant,
-                    det,
-                    bestMatch.distance
-                  );
+                  await handleMarkAttendance(matchedRegistrant);
                 }
               }
             }
@@ -360,7 +405,6 @@ export default function Attendance({ currentUser }) {
     };
   }, [isScanning, modelsReady, selectedCenter, selectedEvent, gateName, saveSnapshot]);
 
-  // स्मूथ कॅनव्हास ओव्हरले ड्रॉइंग
   useEffect(() => {
     if (!isScanning) return;
     let rafId;
