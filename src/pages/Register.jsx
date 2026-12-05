@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as faceapi from "@vladmandic/face-api";
 import { supabase } from "../lib/supabaseClient";
 import { loadFaceModels } from "../utils/faceEngine";
@@ -38,19 +38,16 @@ function dataUrlToBlob(dataUrl) {
 }
 
 export default function Register({ currentUser }) {
-  const isCoordinator =
-    String(currentUser?.role || "").toLowerCase() === "coordinator";
+  const isSuperAdmin =
+    String(currentUser?.role || "").toLowerCase() === "super_admin";
 
-  const [centers, setCenters] = useState([]);
-  const [events, setEvents] = useState([]);
   const [existingRegistrants, setExistingRegistrants] = useState([]);
+  const [searchText, setSearchText] = useState("");
 
   const [regNo, setRegNo] = useState("");
   const [fullName, setFullName] = useState("");
   const [roleTitle, setRoleTitle] = useState("Student");
   const [mobile, setMobile] = useState("");
-  const [selectedCenter, setSelectedCenter] = useState("");
-  const [selectedEvent, setSelectedEvent] = useState("");
 
   const [modelsReady, setModelsReady] = useState(false);
   const [modelStatusText, setModelStatusText] = useState(
@@ -73,58 +70,14 @@ export default function Register({ currentUser }) {
 
     async function loadInitialData() {
       try {
-        const [
-          { data: centerList, error: cErr },
-          { data: eventList, error: eErr },
-          { data: regList, error: rErr },
-        ] = await Promise.all([
-          supabase.from("centers").select("*").order("name", { ascending: true }),
-          supabase.from("events").select("*"),
-          supabase.from("registrants").select("*"),
-        ]);
-
-        if (cErr) throw cErr;
-        if (eErr) throw eErr;
+        const { data: regList, error: rErr } = await supabase
+          .from("registrants")
+          .select("*");
         if (rErr) throw rErr;
-
         if (!active) return;
-
-        if (!isCoordinator) {
-          setCenters(centerList || []);
-          setEvents(eventList || []);
-        } else if (currentUser?.id) {
-          const { data: assigns } = await supabase
-            .from("user_assignments")
-            .select("center_id, event_id")
-            .eq("user_id", currentUser.id);
-
-          const allowedCenterIds = new Set(
-            (assigns || []).map((a) => a.center_id).filter(Boolean).map(String)
-          );
-          const allowedEventIds = new Set(
-            (assigns || []).map((a) => a.event_id).filter(Boolean).map(String)
-          );
-
-          const filteredCenters = (centerList || []).filter((c) =>
-            allowedCenterIds.has(String(c.id))
-          );
-          const filteredEvents = (eventList || []).filter(
-            (ev) =>
-              allowedEventIds.has(String(ev.id)) ||
-              (ev.center_id && allowedCenterIds.has(String(ev.center_id)))
-          );
-
-          setCenters(filteredCenters);
-          setEvents(filteredEvents);
-
-          if (filteredCenters.length === 1) {
-            setSelectedCenter(String(filteredCenters[0].id));
-          }
-        }
-
         setExistingRegistrants(regList || []);
       } catch (err) {
-        console.error("Failed to load registration metadata:", err);
+        console.error("Failed to load registrants:", err);
       }
 
       try {
@@ -144,15 +97,7 @@ export default function Register({ currentUser }) {
     return () => {
       active = false;
     };
-  }, [currentUser, isCoordinator]);
-
-  const filteredEvents = useMemo(() => {
-    if (!selectedCenter) return events;
-    const matching = events.filter(
-      (ev) => !ev.center_id || String(ev.center_id) === String(selectedCenter)
-    );
-    return matching.length > 0 ? matching : events;
-  }, [events, selectedCenter]);
+  }, []);
 
   function stopCamera() {
     setCameraActive(false);
@@ -260,7 +205,7 @@ export default function Register({ currentUser }) {
         setCapturedDescriptor(null);
         setCapturedPhotoUrl("");
         setErrorMsg(
-          `हा चेहरा आधीच "${matchedName}" (${matchedId}) नावाने रजिस्टर आहे. पुन्हा नवीन रजिस्ट्रेशन करता येणार नाही.`
+          `हा चेहरा आधीच "${matchedName}" (${matchedId}) नावाने रजिस्टर आहे. पुन्हा रजिस्ट्रेशन करता येणार नाही.`
         );
         return;
       }
@@ -274,9 +219,7 @@ export default function Register({ currentUser }) {
 
       setCapturedDescriptor(Array.from(detection.descriptor));
       setCapturedPhotoUrl(dataUrl);
-      setStatusMsg(
-        "चेहरा यशस्वी कॅप्चर झाला आणि नवीन (Unique) असल्याचे तपासले गेले."
-      );
+      setStatusMsg("चेहरा यशस्वी कॅप्चर झाला.");
       stopCamera();
     } catch (err) {
       console.error("Face capture error:", err);
@@ -299,7 +242,6 @@ export default function Register({ currentUser }) {
       return;
     }
 
-    // सबमिट करतानाही पुन्हा एकदा डुप्लिकेट तपासणी
     const duplicateCheck = findDuplicateFaceMatch(
       new Float32Array(capturedDescriptor)
     );
@@ -314,7 +256,6 @@ export default function Register({ currentUser }) {
 
     setSubmitting(true);
     try {
-      // डुप्लिकेट Reg. No. तपासणी
       const { data: sameRegNo, error: checkErr } = await supabase
         .from("registrants")
         .select("id, reg_no, full_name")
@@ -357,8 +298,6 @@ export default function Register({ currentUser }) {
         full_name: fullName.trim(),
         role_title: roleTitle || "Student",
         mobile: mobile.trim() || null,
-        center_id: selectedCenter || null,
-        event_id: selectedEvent || null,
         photo_url: photoUrl,
         descriptor: capturedDescriptor,
       };
@@ -372,7 +311,7 @@ export default function Register({ currentUser }) {
       if (insErr) throw insErr;
 
       if (insertedRow) {
-        setExistingRegistrants((prev) => [...prev, insertedRow]);
+        setExistingRegistrants((prev) => [insertedRow, ...prev]);
       }
 
       setStatusMsg(
@@ -393,8 +332,19 @@ export default function Register({ currentUser }) {
     }
   }
 
+  const visibleRegistrants = existingRegistrants.filter((r) => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(r.full_name || "").toLowerCase().includes(q) ||
+      String(r.reg_no || "").toLowerCase().includes(q) ||
+      String(r.mobile || "").toLowerCase().includes(q) ||
+      String(r.role_title || r.role || "").toLowerCase().includes(q)
+    );
+  });
+
   return (
-    <div className="mx-auto max-w-3xl space-y-5 p-4 pb-24">
+    <div className="mx-auto max-w-4xl space-y-6 p-4 pb-24">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
           <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
@@ -477,48 +427,6 @@ export default function Register({ currentUser }) {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-sm font-semibold text-slate-800">
-              Center
-            </label>
-            <select
-              value={selectedCenter}
-              onChange={(e) => {
-                setSelectedCenter(e.target.value);
-                setSelectedEvent("");
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="">-- Center निवडा --</option>
-              {centers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-sm font-semibold text-slate-800">
-              Event
-            </label>
-            <select
-              value={selectedEvent}
-              onChange={(e) => setSelectedEvent(e.target.value)}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="">-- Event निवडा --</option>
-              {filteredEvents.map((ev) => (
-                <option key={ev.id} value={ev.id}>
-                  {ev.name || ev.title || `Event ${ev.id}`}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* कॅमेरा आणि फोटो कॅप्चर विभाग */}
         <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
           <div className="flex flex-wrap gap-3">
             {!cameraActive ? (
@@ -602,6 +510,83 @@ export default function Register({ currentUser }) {
           {submitting ? "सेव्ह होत आहे..." : "रजिस्ट्रेशन सेव्ह करा"}
         </button>
       </form>
+
+      {/* फक्त super_admin साठी रजिस्टर केलेल्या लोकांची यादी */}
+      {isSuperAdmin && (
+        <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-bold text-slate-900">
+              रजिस्टर केलेले चेहरे ({visibleRegistrants.length})
+            </h2>
+            <input
+              type="text"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="नाव / ID / मोबाईल शोधा"
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none sm:w-64"
+            />
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+              <thead className="bg-slate-50 text-xs font-semibold uppercase text-slate-600">
+                <tr>
+                  <th className="px-4 py-3">फोटो</th>
+                  <th className="px-4 py-3">ID</th>
+                  <th className="px-4 py-3">पूर्ण नाव</th>
+                  <th className="px-4 py-3">पद / रोल</th>
+                  <th className="px-4 py-3">मोबाईल</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {visibleRegistrants.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className="px-4 py-6 text-center text-slate-500"
+                    >
+                      कोणतीही नोंदणी आढळली नाही.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleRegistrants.map((reg) => {
+                    const photo = reg.photo_url || reg.avatar_url || "";
+                    return (
+                      <tr key={reg.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5">
+                          {photo ? (
+                            <img
+                              src={photo}
+                              alt={reg.full_name}
+                              className="h-10 w-10 rounded-full object-cover ring-1 ring-slate-200"
+                            />
+                          ) : (
+                            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-600">
+                              {(reg.full_name || "?").slice(0, 1)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-xs text-slate-700">
+                          {reg.reg_no || "-"}
+                        </td>
+                        <td className="px-4 py-2.5 font-semibold text-slate-900">
+                          {reg.full_name || "-"}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">
+                          {reg.role_title || reg.role || "-"}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">
+                          {reg.mobile || "-"}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
