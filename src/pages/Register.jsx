@@ -41,8 +41,11 @@ export default function Register({ currentUser }) {
   const isSuperAdmin =
     String(currentUser?.role || "").toLowerCase() === "super_admin";
 
+  const isMobileDevice =
+    typeof navigator !== "undefined" &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
   const [existingRegistrants, setExistingRegistrants] = useState([]);
-  const [searchText, setSearchText] = useState("");
 
   const [regNo, setRegNo] = useState("");
   const [fullName, setFullName] = useState("");
@@ -54,7 +57,7 @@ export default function Register({ currentUser }) {
     "मॉडेल्स लोड होत आहेत..."
   );
 
-  const [cameraActive, setCameraActive] = useState(false);
+  const [facingMode, setFacingMode] = useState("user"); // "user" (Front) | "environment" (Back)
   const [capturedPhotoUrl, setCapturedPhotoUrl] = useState("");
   const [capturedDescriptor, setCapturedDescriptor] = useState(null);
 
@@ -65,17 +68,25 @@ export default function Register({ currentUser }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
+  // नोंदणीकृत लोकांची यादी व AI मॉडेल्स लोड करणे
   useEffect(() => {
     let active = true;
 
-    async function loadInitialData() {
+    async function init() {
       try {
         const { data: regList, error: rErr } = await supabase
           .from("registrants")
-          .select("*");
-        if (rErr) throw rErr;
-        if (!active) return;
-        setExistingRegistrants(regList || []);
+          .select("*")
+          .order("created_at", { ascending: false });
+
+        if (!rErr && active) {
+          setExistingRegistrants(regList || []);
+        } else if (rErr) {
+          const { data: fallbackList } = await supabase
+            .from("registrants")
+            .select("*");
+          if (active) setExistingRegistrants(fallbackList || []);
+        }
       } catch (err) {
         console.error("Failed to load registrants:", err);
       }
@@ -93,62 +104,63 @@ export default function Register({ currentUser }) {
       }
     }
 
-    loadInitialData();
+    init();
     return () => {
       active = false;
     };
   }, []);
 
-  function stopCamera() {
-    setCameraActive(false);
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-  }
-
+  // कॅमेरा आपोआप सुरू ठेवणे (facingMode बदलल्यास पुन्हा सुरू होतो)
   useEffect(() => {
-    return () => {
-      stopCamera();
-    };
-  }, []);
+    let active = true;
 
-  async function handleStartCamera() {
-    setErrorMsg("");
-    setStatusMsg("");
+    async function startLiveCamera() {
+      try {
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((track) => track.stop());
+          streamRef.current = null;
+        }
 
-    if (!modelsReady) {
-      setErrorMsg("कृपया AI मॉडेल्स तयार होईपर्यंत प्रतीक्षा करा.");
-      return;
-    }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
 
-    try {
-      stopCamera();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: "user",
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-        },
-        audio: false,
-      });
+        if (!active) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
 
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+        setErrorMsg("");
+      } catch (err) {
+        console.error("Live camera error:", err);
+        if (active) {
+          setErrorMsg(
+            "कॅमेरा सुरू करता आला नाही. कृपया ब्राउझर कॅमेरा परवानगी व HTTPS तपासा."
+          );
+        }
       }
-      setCameraActive(true);
-    } catch (err) {
-      console.error("Register camera error:", err);
-      setErrorMsg(
-        "कॅमेरा सुरू करता आला नाही. कृपया कॅमेरा परवानगी व HTTPS तपासा."
-      );
     }
-  }
+
+    startLiveCamera();
+
+    return () => {
+      active = false;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+    };
+  }, [facingMode]);
 
   function findDuplicateFaceMatch(newDescriptor) {
     if (!newDescriptor) return null;
@@ -172,13 +184,13 @@ export default function Register({ currentUser }) {
     setStatusMsg("");
 
     if (!modelsReady) {
-      setErrorMsg("AI मॉडेल्स अद्याप तयार झाले नाहीत.");
+      setErrorMsg("कृपया AI मॉडेल्स तयार होईपर्यंत प्रतीक्षा करा.");
       return;
     }
 
     const video = videoRef.current;
     if (!video || video.readyState < 2) {
-      setErrorMsg("कृपया आधी कॅमेरा सुरू करा व चेहरा फ्रेममध्ये आणा.");
+      setErrorMsg("कॅमेरा अद्याप तयार नाही. कृपया काही क्षण प्रतीक्षा करा.");
       return;
     }
 
@@ -193,7 +205,7 @@ export default function Register({ currentUser }) {
 
       if (!detection || !detection.descriptor) {
         setErrorMsg(
-          "चेहरा स्पष्ट दिसला नाही. कृपया चांगल्या प्रकाशात सरळ कॅमेऱ्याकडे पाहून पुन्हा प्रयत्न करा."
+          "चेहरा स्पष्ट दिसला नाही. कृपया चांगल्या प्रकाशात सरळ कॅमेऱ्याकडे पाहून पुन्हा फोटो कॅप्चर करा."
         );
         return;
       }
@@ -205,7 +217,7 @@ export default function Register({ currentUser }) {
         setCapturedDescriptor(null);
         setCapturedPhotoUrl("");
         setErrorMsg(
-          `हा चेहरा आधीच "${matchedName}" (${matchedId}) नावाने रजिस्टर आहे. पुन्हा रजिस्ट्रेशन करता येणार नाही.`
+          `हा चेहरा आधीच "${matchedName}" (${matchedId}) नावाने रजिस्टर आहे. पुन्हा नवीन रजिस्ट्रेशन करता येणार नाही.`
         );
         return;
       }
@@ -219,8 +231,9 @@ export default function Register({ currentUser }) {
 
       setCapturedDescriptor(Array.from(detection.descriptor));
       setCapturedPhotoUrl(dataUrl);
-      setStatusMsg("चेहरा यशस्वी कॅप्चर झाला.");
-      stopCamera();
+      setStatusMsg(
+        "फोटो कॅप्चर झाला. हा चेहरा नवीन असल्याचे तपासले गेले आहे."
+      );
     } catch (err) {
       console.error("Face capture error:", err);
       setErrorMsg("फोटो कॅप्चर करताना अडचण आली.");
@@ -238,7 +251,7 @@ export default function Register({ currentUser }) {
     }
 
     if (!capturedDescriptor || !capturedPhotoUrl) {
-      setErrorMsg("कृपया आधी कॅमेरामधून चेहरा कॅप्चर करा.");
+      setErrorMsg("कृपया आधी 'फोटो कॅप्चर करा' बटणावर क्लिक करा.");
       return;
     }
 
@@ -249,7 +262,7 @@ export default function Register({ currentUser }) {
       setErrorMsg(
         `हा चेहरा आधीच "${duplicateCheck.registrant.full_name}" (${
           duplicateCheck.registrant.reg_no || "ID नाही"
-        }) नावाने रजिस्टर आहे.`
+        }) नावाने रजिस्टर आहे. पुन्हा रजिस्ट्रेशन होऊ शकत नाही.`
       );
       return;
     }
@@ -332,26 +345,15 @@ export default function Register({ currentUser }) {
     }
   }
 
-  const visibleRegistrants = existingRegistrants.filter((r) => {
-    const q = searchText.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      String(r.full_name || "").toLowerCase().includes(q) ||
-      String(r.reg_no || "").toLowerCase().includes(q) ||
-      String(r.mobile || "").toLowerCase().includes(q) ||
-      String(r.role_title || r.role || "").toLowerCase().includes(q)
-    );
-  });
-
   return (
-    <div className="mx-auto max-w-4xl space-y-6 p-4 pb-24">
+    <div className="mx-auto max-w-4xl space-y-5 p-4 pb-24">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
           <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
             विद्यार्थी / स्टाफ फेस रजिस्ट्रेशन
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            तुमची माहिती भरा आणि फ्रेममध्ये चेहरा ठेवून फोटो कॅप्चर करा
+            माहिती भरा आणि लाइव्ह कॅमेरामधून फोटो कॅप्चर करा
           </p>
         </div>
 
@@ -427,42 +429,41 @@ export default function Register({ currentUser }) {
           </div>
         </div>
 
+        {/* कॅमेरा बॉक्स आणि त्याखाली फोटो कॅप्चर बटण */}
         <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
-          <div className="flex flex-wrap gap-3">
-            {!cameraActive ? (
-              <button
-                type="button"
-                onClick={handleStartCamera}
-                disabled={!modelsReady}
-                className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                कॅमेरा सुरू करा
-              </button>
-            ) : (
-              <>
+          {isMobileDevice && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700">
+                कॅमेरा निवडा:
+              </span>
+              <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={handleCaptureFace}
-                  className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700"
+                  onClick={() => setFacingMode("user")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                    facingMode === "user"
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-300 bg-white text-slate-700"
+                  }`}
                 >
-                  फोटो कॅप्चर करा
+                  Front कॅमेरा
                 </button>
                 <button
                   type="button"
-                  onClick={stopCamera}
-                  className="rounded-xl bg-slate-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700"
+                  onClick={() => setFacingMode("environment")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                    facingMode === "environment"
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-300 bg-white text-slate-700"
+                  }`}
                 >
-                  कॅमेरा बंद करा
+                  Back कॅमेरा
                 </button>
-              </>
-            )}
-          </div>
+              </div>
+            </div>
+          )}
 
-          <div
-            className={`overflow-hidden rounded-xl border border-slate-300 bg-slate-950 ${
-              cameraActive ? "block" : "hidden"
-            }`}
-          >
+          <div className="overflow-hidden rounded-xl border border-slate-300 bg-slate-950">
             <video
               ref={videoRef}
               playsInline
@@ -470,6 +471,15 @@ export default function Register({ currentUser }) {
               className="h-auto w-full object-cover"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={handleCaptureFace}
+            disabled={!modelsReady}
+            className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            फोटो कॅप्चर करा
+          </button>
 
           {capturedPhotoUrl && (
             <div className="flex items-center gap-4 rounded-xl border border-emerald-200 bg-white p-3">
@@ -511,49 +521,42 @@ export default function Register({ currentUser }) {
         </button>
       </form>
 
-      {/* फक्त super_admin साठी रजिस्टर केलेल्या लोकांची यादी */}
+      {/* रजिस्टरर्ड लोकांची यादी फक्त super_admin लॉगिनला */}
       {isSuperAdmin && (
-        <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-lg font-bold text-slate-900">
-              रजिस्टर केलेले चेहरे ({visibleRegistrants.length})
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-900">
+              रजिस्टर केलेले चेहरे ({existingRegistrants.length})
             </h2>
-            <input
-              type="text"
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              placeholder="नाव / ID / मोबाईल शोधा"
-              className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none sm:w-64"
-            />
           </div>
 
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
               <thead className="bg-slate-50 text-xs font-semibold uppercase text-slate-600">
                 <tr>
-                  <th className="px-4 py-3">फोटो</th>
-                  <th className="px-4 py-3">ID</th>
-                  <th className="px-4 py-3">पूर्ण नाव</th>
-                  <th className="px-4 py-3">पद / रोल</th>
-                  <th className="px-4 py-3">मोबाईल</th>
+                  <th className="px-3 py-2.5">फोटो</th>
+                  <th className="px-3 py-2.5">ID</th>
+                  <th className="px-3 py-2.5">पूर्ण नाव</th>
+                  <th className="px-3 py-2.5">पद / रोल</th>
+                  <th className="px-3 py-2.5">मोबाईल</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {visibleRegistrants.length === 0 ? (
+                {existingRegistrants.length === 0 ? (
                   <tr>
                     <td
                       colSpan={5}
-                      className="px-4 py-6 text-center text-slate-500"
+                      className="px-3 py-6 text-center text-slate-500"
                     >
-                      कोणतीही नोंदणी आढळली नाही.
+                      अद्याप कोणतेही रजिस्ट्रेशन झालेले नाही.
                     </td>
                   </tr>
                 ) : (
-                  visibleRegistrants.map((reg) => {
+                  existingRegistrants.map((reg) => {
                     const photo = reg.photo_url || reg.avatar_url || "";
                     return (
                       <tr key={reg.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-2.5">
+                        <td className="px-3 py-2">
                           {photo ? (
                             <img
                               src={photo}
@@ -566,16 +569,16 @@ export default function Register({ currentUser }) {
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-700">
+                        <td className="px-3 py-2 font-mono text-xs text-slate-700">
                           {reg.reg_no || "-"}
                         </td>
-                        <td className="px-4 py-2.5 font-semibold text-slate-900">
+                        <td className="px-3 py-2 font-semibold text-slate-900">
                           {reg.full_name || "-"}
                         </td>
-                        <td className="px-4 py-2.5 text-slate-700">
+                        <td className="px-3 py-2 text-slate-700">
                           {reg.role_title || reg.role || "-"}
                         </td>
-                        <td className="px-4 py-2.5 text-slate-700">
+                        <td className="px-3 py-2 text-slate-700">
                           {reg.mobile || "-"}
                         </td>
                       </tr>
