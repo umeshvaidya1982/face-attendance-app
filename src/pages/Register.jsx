@@ -47,17 +47,18 @@ export default function Register({ currentUser }) {
 
   const [existingRegistrants, setExistingRegistrants] = useState([]);
 
-  const [regNo, setRegNo] = useState("");
+  const [regNumber, setRegNumber] = useState("");
   const [fullName, setFullName] = useState("");
-  const [roleTitle, setRoleTitle] = useState("Student");
+  const [designation, setDesignation] = useState("Student");
   const [mobile, setMobile] = useState("");
+  const [department, setDepartment] = useState("");
 
   const [modelsReady, setModelsReady] = useState(false);
   const [modelStatusText, setModelStatusText] = useState(
     "मॉडेल्स लोड होत आहेत..."
   );
 
-  const [facingMode, setFacingMode] = useState("user"); // "user" (Front) | "environment" (Back)
+  const [facingMode, setFacingMode] = useState("user");
   const [capturedPhotoUrl, setCapturedPhotoUrl] = useState("");
   const [capturedDescriptor, setCapturedDescriptor] = useState(null);
 
@@ -68,7 +69,6 @@ export default function Register({ currentUser }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
-  // नोंदणीकृत लोकांची यादी व AI मॉडेल्स लोड करणे
   useEffect(() => {
     let active = true;
 
@@ -110,7 +110,6 @@ export default function Register({ currentUser }) {
     };
   }, []);
 
-  // कॅमेरा आपोआप सुरू ठेवणे (facingMode बदलल्यास पुन्हा सुरू होतो)
   useEffect(() => {
     let active = true;
 
@@ -167,7 +166,7 @@ export default function Register({ currentUser }) {
 
     for (const reg of existingRegistrants) {
       const existingDesc = parseDescriptor(
-        reg.descriptor || reg.face_descriptor || reg.embedding
+        reg.face_descriptor || reg.descriptor || reg.embedding
       );
       if (!existingDesc || existingDesc.length !== newDescriptor.length) continue;
 
@@ -213,7 +212,7 @@ export default function Register({ currentUser }) {
       const duplicate = findDuplicateFaceMatch(detection.descriptor);
       if (duplicate) {
         const matchedName = duplicate.registrant.full_name || "नोंदणीकृत व्यक्ती";
-        const matchedId = duplicate.registrant.reg_no || "ID नाही";
+        const matchedId = duplicate.registrant.reg_number || "ID नाही";
         setCapturedDescriptor(null);
         setCapturedPhotoUrl("");
         setErrorMsg(
@@ -231,9 +230,7 @@ export default function Register({ currentUser }) {
 
       setCapturedDescriptor(Array.from(detection.descriptor));
       setCapturedPhotoUrl(dataUrl);
-      setStatusMsg(
-        "फोटो कॅप्चर झाला. हा चेहरा नवीन असल्याचे तपासले गेले आहे."
-      );
+      setStatusMsg("फोटो कॅप्चर झाला. हा चेहरा नवीन असल्याचे तपासले गेले आहे.");
     } catch (err) {
       console.error("Face capture error:", err);
       setErrorMsg("फोटो कॅप्चर करताना अडचण आली.");
@@ -245,7 +242,7 @@ export default function Register({ currentUser }) {
     setErrorMsg("");
     setStatusMsg("");
 
-    if (!regNo.trim() || !fullName.trim()) {
+    if (!regNumber.trim() || !fullName.trim()) {
       setErrorMsg("कृपया रजिस्ट्रेशन नंबर / ID आणि पूर्ण नाव भरा.");
       return;
     }
@@ -261,7 +258,7 @@ export default function Register({ currentUser }) {
     if (duplicateCheck) {
       setErrorMsg(
         `हा चेहरा आधीच "${duplicateCheck.registrant.full_name}" (${
-          duplicateCheck.registrant.reg_no || "ID नाही"
+          duplicateCheck.registrant.reg_number || "ID नाही"
         }) नावाने रजिस्टर आहे. पुन्हा रजिस्ट्रेशन होऊ शकत नाही.`
       );
       return;
@@ -271,14 +268,14 @@ export default function Register({ currentUser }) {
     try {
       const { data: sameRegNo, error: checkErr } = await supabase
         .from("registrants")
-        .select("id, reg_no, full_name")
-        .eq("reg_no", regNo.trim())
+        .select("id, reg_number, full_name")
+        .eq("reg_number", regNumber.trim())
         .limit(1);
 
       if (checkErr) throw checkErr;
       if (sameRegNo && sameRegNo.length > 0) {
         setErrorMsg(
-          `रजिस्ट्रेशन नंबर "${regNo.trim()}" हा आधीच "${
+          `रजिस्ट्रेशन नंबर "${regNumber.trim()}" हा आधीच "${
             sameRegNo[0].full_name
           }" साठी वापरलेला आहे.`
         );
@@ -288,7 +285,7 @@ export default function Register({ currentUser }) {
 
       let photoUrl = "";
       const blob = dataUrlToBlob(capturedPhotoUrl);
-      const filePath = `registrants/${Date.now()}_${regNo.trim()}.jpg`;
+      const filePath = `registrants/${Date.now()}_${regNumber.trim()}.jpg`;
 
       const { error: upErr } = await supabase.storage
         .from("attendance-photos")
@@ -297,22 +294,29 @@ export default function Register({ currentUser }) {
           upsert: false,
         });
 
-      if (!upErr) {
-        const { data: pubData } = supabase.storage
-          .from("attendance-photos")
-          .getPublicUrl(filePath);
-        photoUrl = pubData?.publicUrl || "";
-      } else {
-        photoUrl = capturedPhotoUrl;
+      if (upErr) {
+        throw new Error(
+          `फोटो अपलोड करता आला नाही: ${upErr.message || "Storage परवानगी तपासा"}`
+        );
+      }
+
+      const { data: pubData } = supabase.storage
+        .from("attendance-photos")
+        .getPublicUrl(filePath);
+      photoUrl = pubData?.publicUrl || "";
+
+      if (!photoUrl) {
+        throw new Error("फोटोचा Public URL मिळाला नाही.");
       }
 
       const payload = {
-        reg_no: regNo.trim(),
+        reg_number: regNumber.trim(),
         full_name: fullName.trim(),
-        role_title: roleTitle || "Student",
+        designation: designation || "Student",
         mobile: mobile.trim() || null,
+        department: department.trim() || null,
         photo_url: photoUrl,
-        descriptor: capturedDescriptor,
+        face_descriptor: capturedDescriptor,
       };
 
       const { data: insertedRow, error: insErr } = await supabase
@@ -328,17 +332,20 @@ export default function Register({ currentUser }) {
       }
 
       setStatusMsg(
-        `"${fullName.trim()}" (${regNo.trim()}) यांचे फेस रजिस्ट्रेशन यशस्वी पूर्ण झाले!`
+        `"${fullName.trim()}" (${regNumber.trim()}) यांचे फेस रजिस्ट्रेशन यशस्वी पूर्ण झाले!`
       );
-      setRegNo("");
+      setRegNumber("");
       setFullName("");
       setMobile("");
+      setDepartment("");
       setCapturedPhotoUrl("");
       setCapturedDescriptor(null);
     } catch (err) {
       console.error("Registration save error:", err);
       setErrorMsg(
-        "रजिस्ट्रेशन सेव्ह करताना एरर आला. कृपया डेटाबेस कॉलम व परवानग्या तपासा."
+        err?.message
+          ? `रजिस्ट्रेशन सेव्ह करताना एरर: ${err.message}`
+          : "रजिस्ट्रेशन सेव्ह करताना एरर आला. कृपया डेटाबेस कॉलम व परवानग्या तपासा."
       );
     } finally {
       setSubmitting(false);
@@ -378,9 +385,9 @@ export default function Register({ currentUser }) {
           </label>
           <input
             type="text"
-            value={regNo}
-            onChange={(e) => setRegNo(e.target.value)}
-            placeholder="उदा. STU-1024/MH260687654"
+            value={regNumber}
+            onChange={(e) => setRegNumber(e.target.value)}
+            placeholder="उदा. MH260800000090/542100000"
             className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
           />
         </div>
@@ -398,19 +405,20 @@ export default function Register({ currentUser }) {
           />
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div>
             <label className="mb-1 block text-sm font-semibold text-slate-800">
               पद / रोल *
             </label>
             <select
-              value={roleTitle}
-              onChange={(e) => setRoleTitle(e.target.value)}
+              value={designation}
+              onChange={(e) => setDesignation(e.target.value)}
               className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             >
-              <option value="Student">Student</option>              
+              <option value="Student">Student</option>
               <option value="Faculty">Faculty</option>
               <option value="Staff">Staff</option>
+              <option value="Faculty">ALC</option>
               <option value="Guest">Guest</option>
             </select>
           </div>
@@ -427,9 +435,21 @@ export default function Register({ currentUser }) {
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
           </div>
+
+          <div>
+            <label className="mb-1 block text-sm font-semibold text-slate-800">
+              विभाग / कोर्स (Department)
+            </label>
+            <input
+              type="text"
+              value={department}
+              onChange={(e) => setDepartment(e.target.value)}
+              placeholder="उदा. MS-CIT / Admin"
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
         </div>
 
-        {/* कॅमेरा बॉक्स आणि त्याखाली फोटो कॅप्चर बटण */}
         <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
           {isMobileDevice && (
             <div className="flex items-center justify-between gap-2">
@@ -521,7 +541,6 @@ export default function Register({ currentUser }) {
         </button>
       </form>
 
-      {/* रजिस्टरर्ड लोकांची यादी फक्त super_admin लॉगिनला */}
       {isSuperAdmin && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="mb-3 flex items-center justify-between">
@@ -570,13 +589,13 @@ export default function Register({ currentUser }) {
                           )}
                         </td>
                         <td className="px-3 py-2 font-mono text-xs text-slate-700">
-                          {reg.reg_no || "-"}
+                          {reg.reg_number || reg.reg_no || "-"}
                         </td>
                         <td className="px-3 py-2 font-semibold text-slate-900">
                           {reg.full_name || "-"}
                         </td>
                         <td className="px-3 py-2 text-slate-700">
-                          {reg.role_title || reg.role || "-"}
+                          {reg.designation || reg.role_title || reg.role || "-"}
                         </td>
                         <td className="px-3 py-2 text-slate-700">
                           {reg.mobile || "-"}
