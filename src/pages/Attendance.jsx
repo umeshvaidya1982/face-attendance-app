@@ -5,6 +5,7 @@ import { buildFaceMatcher, loadFaceModels } from "../utils/faceEngine";
 
 const SCAN_INTERVAL_MS = 300; // दर 300ms ला 1 स्कॅन
 const MATCH_COOLDOWN_MS = 5000; // एकाच व्यक्तीसाठी 5 सेकंद कूलडाउन
+const DUPLICATE_FACE_THRESHOLD = 0.5; // 0.50 पेक्षा कमी अंतर असल्यास आधीच रजिस्टर मानले जाते
 
 function getTodayDateKey() {
   const now = new Date();
@@ -27,7 +28,30 @@ function dataUrlToBlob(dataUrl) {
   return new Blob([u8arr], { type: mime });
 }
 
+function extractDescriptorArray(reg) {
+  const raw = reg?.descriptor || reg?.face_descriptor || reg?.embedding;
+  if (!raw) return null;
+  if (raw instanceof Float32Array) return raw;
+  if (Array.isArray(raw)) return new Float32Array(raw.map(Number));
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return new Float32Array(parsed.map(Number));
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "object") {
+    const vals = Object.values(raw).map(Number);
+    if (vals.length > 0) return new Float32Array(vals);
+  }
+  return null;
+}
+
 export default function Attendance({ currentUser }) {
+  const isCoordinator =
+    String(currentUser?.role || "").toLowerCase() === "coordinator";
+
   const [centers, setCenters] = useState([]);
   const [events, setEvents] = useState([]);
   const [selectedCenter, setSelectedCenter] = useState("");
@@ -41,6 +65,7 @@ export default function Attendance({ currentUser }) {
   );
   const [isScanning, setIsScanning] = useState(false);
   const [cameraError, setCameraError] = useState("");
+  const [duplicateAlert, setDuplicateAlert] = useState("");
   const [markedCount, setMarkedCount] = useState(0);
   const [recentMarks, setRecentMarks] = useState([]);
 
@@ -48,6 +73,7 @@ export default function Attendance({ currentUser }) {
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
   const audioCtxRef = useRef(null);
+  const registrantsListRef = useRef([]);
   const registrantsMapRef = useRef(new Map());
   const matcherRef = useRef(null);
   const isDetectingRef = useRef(false);
@@ -91,6 +117,20 @@ export default function Attendance({ currentUser }) {
     }
   }
 
+  // नवीन रजिस्ट्रेशनसाठी वापरता येईल असे helper फंक्शन (आधीच रजिस्टर चेहरा असल्यास ब्लॉक करते)
+  function findExistingDuplicateFace(newDescriptor) {
+    if (!newDescriptor) return null;
+    for (const reg of registrantsListRef.current) {
+      const existingDesc = extractDescriptorArray(reg);
+      if (!existingDesc || existingDesc.length !== newDescriptor.length) continue;
+      const dist = faceapi.euclideanDistance(newDescriptor, existingDesc);
+      if (dist < DUPLICATE_FACE_THRESHOLD) {
+        return { registrant: reg, distance: dist };
+      }
+    }
+    return null;
+  }
+
   useEffect(() => {
     let active = true;
 
@@ -98,15 +138,12 @@ export default function Attendance({ currentUser }) {
       try {
         const [{ data: centerList }, { data: eventList }] = await Promise.all([
           supabase.from("centers").select("*").order("name", { ascending: true }),
-          supabase
-            .from("events")
-            .select("*")
-            .order("created_at", { ascending: false }),
+          supabase.from("events").select("*"),
         ]);
 
         if (!active) return;
 
-        if (currentUser?.role === "super_admin") {
+        if (!isCoordinator) {
           setCenters(centerList || []);
           setEvents(eventList || []);
         } else if (currentUser?.id) {
@@ -116,25 +153,26 @@ export default function Attendance({ currentUser }) {
             .eq("user_id", currentUser.id);
 
           const allowedCenterIds = new Set(
-            (assigns || []).map((a) => a.center_id).filter(Boolean)
+            (assigns || []).map((a) => a.center_id).filter(Boolean).map(String)
           );
           const allowedEventIds = new Set(
-            (assigns || []).map((a) => a.event_id).filter(Boolean)
+            (assigns || []).map((a) => a.event_id).filter(Boolean).map(String)
           );
 
           const filteredCenters = (centerList || []).filter((c) =>
-            allowedCenterIds.has(c.id)
+            allowedCenterIds.has(String(c.id))
           );
           const filteredEvents = (eventList || []).filter(
             (ev) =>
-              allowedEventIds.has(ev.id) || allowedCenterIds.has(ev.center_id)
+              allowedEventIds.has(String(ev.id)) ||
+              (ev.center_id && allowedCenterIds.has(String(ev.center_id)))
           );
 
           setCenters(filteredCenters);
           setEvents(filteredEvents);
 
           if (filteredCenters.length === 1) {
-            setSelectedCenter(filteredCenters[0].id);
+            setSelectedCenter(String(filteredCenters[0].id));
           }
         }
       } catch (err) {
@@ -152,8 +190,9 @@ export default function Attendance({ currentUser }) {
 
         if (!active) return;
 
+        registrantsListRef.current = regList || [];
         const map = new Map();
-        (regList || []).forEach((r) => map.set(r.id, r));
+        (regList || []).forEach((r) => map.set(String(r.id), r));
         registrantsMapRef.current = map;
         matcherRef.current = buildFaceMatcher(regList || []);
         setModelsReady(true);
@@ -169,11 +208,13 @@ export default function Attendance({ currentUser }) {
     return () => {
       active = false;
     };
-  }, [currentUser]);
+  }, [currentUser, isCoordinator]);
 
   const filteredEvents = useMemo(() => {
     if (!selectedCenter) return events;
-    const matching = events.filter((ev) => ev.center_id === selectedCenter);
+    const matching = events.filter(
+      (ev) => !ev.center_id || String(ev.center_id) === String(selectedCenter)
+    );
     return matching.length > 0 ? matching : events;
   }, [events, selectedCenter]);
 
@@ -201,6 +242,7 @@ export default function Attendance({ currentUser }) {
 
   async function handleStartAttendance() {
     setCameraError("");
+    setDuplicateAlert("");
 
     if (!selectedCenter) {
       setCameraError("कृपया आधी Center निवडा.");
@@ -283,7 +325,9 @@ export default function Attendance({ currentUser }) {
 
   async function handleMarkAttendance(registrant) {
     const todayKey = getTodayDateKey();
-    const dedupKey = `${todayKey}__${registrant.id}__${selectedCenter}__${selectedEvent || "none"}`;
+    const dedupKey = `${todayKey}__${registrant.id}__${selectedCenter}__${
+      selectedEvent || "none"
+    }`;
 
     if (markedTodaySetRef.current.has(dedupKey)) {
       return;
@@ -366,7 +410,7 @@ export default function Attendance({ currentUser }) {
             const bestMatch = matcher.findBestMatch(det.descriptor);
             if (bestMatch.label !== "unknown" && bestMatch.distance < 0.55) {
               const matchedRegistrant = registrantsMapRef.current.get(
-                bestMatch.label
+                String(bestMatch.label)
               );
               if (matchedRegistrant) {
                 label = matchedRegistrant.reg_no
@@ -509,7 +553,7 @@ export default function Attendance({ currentUser }) {
               <option value="">-- Event --</option>
               {filteredEvents.map((ev) => (
                 <option key={ev.id} value={ev.id}>
-                  {ev.name}
+                  {ev.name || ev.title || `Event ${ev.id}`}
                 </option>
               ))}
             </select>
@@ -538,6 +582,12 @@ export default function Attendance({ currentUser }) {
           />
           अटेंडन्स वेळी नवीन फोटो सेव्ह करा (बंद असल्यास रजिस्ट्रेशन फोटो वापरला जातो व स्टोरेज वाचते)
         </label>
+
+        {duplicateAlert && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-800">
+            {duplicateAlert}
+          </div>
+        )}
 
         {cameraError && (
           <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-medium text-red-700">

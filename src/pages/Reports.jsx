@@ -35,6 +35,9 @@ export default function Reports({ currentUser }) {
     return formatLocalDate(new Date(now.getFullYear(), now.getMonth(), 1));
   }, []);
 
+  const isSuperAdmin = String(currentUser?.role || "").toLowerCase() === "super_admin";
+  const isCoordinator = String(currentUser?.role || "").toLowerCase() === "coordinator";
+
   const [centers, setCenters] = useState([]);
   const [events, setEvents] = useState([]);
   const [allowedCenterIds, setAllowedCenterIds] = useState(new Set());
@@ -42,12 +45,16 @@ export default function Reports({ currentUser }) {
 
   const [selectedCenter, setSelectedCenter] = useState("");
   const [selectedEvent, setSelectedEvent] = useState("");
-  const [reportMode, setReportMode] = useState("date_span"); // "date_span" | "monthly"
+  const [reportMode, setReportMode] = useState("date_span");
   const [fromDate, setFromDate] = useState(firstOfMonthStr);
   const [toDate, setToDate] = useState(todayStr);
-  const [selectedMonth, setSelectedMonth] = useState(todayStr.slice(0, 7)); // YYYY-MM
+  const [selectedMonth, setSelectedMonth] = useState(todayStr.slice(0, 7));
   const [dailyFirstEntryOnly, setDailyFirstEntryOnly] = useState(true);
   const [searchText, setSearchText] = useState("");
+
+  // super_admin साठी Registered Faces टॅब/यादी
+  const [showRegisteredTab, setShowRegisteredTab] = useState(false);
+  const [registrantsList, setRegistrantsList] = useState([]);
 
   const [rawLogs, setRawLogs] = useState([]);
   const [registrantsMap, setRegistrantsMap] = useState(new Map());
@@ -64,16 +71,16 @@ export default function Reports({ currentUser }) {
         const [{ data: centerList, error: cErr }, { data: eventList, error: eErr }] =
           await Promise.all([
             supabase.from("centers").select("*").order("name", { ascending: true }),
-            supabase.from("events").select("*").order("created_at", { ascending: false }),
+            supabase.from("events").select("*"),
           ]);
 
         if (cErr) throw cErr;
         if (eErr) throw eErr;
 
-        let centerSet = new Set((centerList || []).map((c) => c.id));
-        let eventSet = new Set((eventList || []).map((e) => e.id));
+        let centerSet = new Set((centerList || []).map((c) => String(c.id)));
+        let eventSet = new Set((eventList || []).map((e) => String(e.id)));
 
-        if (currentUser?.role === "coordinator" && currentUser?.id) {
+        if (isCoordinator && currentUser?.id) {
           const { data: assigns, error: aErr } = await supabase
             .from("user_assignments")
             .select("center_id, event_id")
@@ -81,21 +88,25 @@ export default function Reports({ currentUser }) {
 
           if (aErr) throw aErr;
 
-          centerSet = new Set((assigns || []).map((a) => a.center_id).filter(Boolean));
-          eventSet = new Set((assigns || []).map((a) => a.event_id).filter(Boolean));
+          centerSet = new Set(
+            (assigns || []).map((a) => a.center_id).filter(Boolean).map(String)
+          );
+          eventSet = new Set(
+            (assigns || []).map((a) => a.event_id).filter(Boolean).map(String)
+          );
         }
 
-        const visibleCenters =
-          currentUser?.role === "coordinator"
-            ? (centerList || []).filter((c) => centerSet.has(c.id))
-            : centerList || [];
+        const visibleCenters = isCoordinator
+          ? (centerList || []).filter((c) => centerSet.has(String(c.id)))
+          : centerList || [];
 
-        const visibleEvents =
-          currentUser?.role === "coordinator"
-            ? (eventList || []).filter(
-                (ev) => eventSet.has(ev.id) || centerSet.has(ev.center_id)
-              )
-            : eventList || [];
+        const visibleEvents = isCoordinator
+          ? (eventList || []).filter(
+              (ev) =>
+                eventSet.has(String(ev.id)) ||
+                (ev.center_id && centerSet.has(String(ev.center_id)))
+            )
+          : eventList || [];
 
         if (!active) return;
 
@@ -105,19 +116,15 @@ export default function Reports({ currentUser }) {
         setEvents(visibleEvents);
 
         const cMap = new Map();
-        (centerList || []).forEach((c) => cMap.set(c.id, c));
+        (centerList || []).forEach((c) => cMap.set(String(c.id), c));
         setCentersMap(cMap);
 
         const eMap = new Map();
-        (eventList || []).forEach((e) => eMap.set(e.id, e));
+        (eventList || []).forEach((e) => eMap.set(String(e.id), e));
         setEventsMap(eMap);
 
-        if (
-          currentUser?.role === "coordinator" &&
-          visibleCenters.length === 1 &&
-          !selectedCenter
-        ) {
-          setSelectedCenter(visibleCenters[0].id);
+        if (isCoordinator && visibleCenters.length === 1 && !selectedCenter) {
+          setSelectedCenter(String(visibleCenters[0].id));
         }
       } catch (err) {
         if (!active) return;
@@ -130,7 +137,7 @@ export default function Reports({ currentUser }) {
     return () => {
       active = false;
     };
-  }, [currentUser]);
+  }, [currentUser, isCoordinator]);
 
   useEffect(() => {
     let active = true;
@@ -147,10 +154,8 @@ export default function Reports({ currentUser }) {
           const [yStr, mStr] = selectedMonth.split("-");
           const year = Number(yStr);
           const monthIdx = Number(mStr) - 1;
-          const firstDay = new Date(year, monthIdx, 1, 0, 0, 0, 0);
-          const lastDay = new Date(year, monthIdx + 1, 0, 23, 59, 59, 999);
-          startIso = firstDay.toISOString();
-          endIso = lastDay.toISOString();
+          startIso = new Date(year, monthIdx, 1, 0, 0, 0, 0).toISOString();
+          endIso = new Date(year, monthIdx + 1, 0, 23, 59, 59, 999).toISOString();
         } else {
           if (fromDate) {
             startIso = new Date(`${fromDate}T00:00:00`).toISOString();
@@ -165,18 +170,10 @@ export default function Reports({ currentUser }) {
           .select("*")
           .order("marked_at", { ascending: true });
 
-        if (startIso) {
-          logsQuery = logsQuery.gte("marked_at", startIso);
-        }
-        if (endIso) {
-          logsQuery = logsQuery.lte("marked_at", endIso);
-        }
-        if (selectedCenter) {
-          logsQuery = logsQuery.eq("center_id", selectedCenter);
-        }
-        if (selectedEvent) {
-          logsQuery = logsQuery.eq("event_id", selectedEvent);
-        }
+        if (startIso) logsQuery = logsQuery.gte("marked_at", startIso);
+        if (endIso) logsQuery = logsQuery.lte("marked_at", endIso);
+        if (selectedCenter) logsQuery = logsQuery.eq("center_id", selectedCenter);
+        if (selectedEvent) logsQuery = logsQuery.eq("event_id", selectedEvent);
 
         const [{ data: logsData, error: logsErr }, { data: regData, error: regErr }] =
           await Promise.all([
@@ -190,8 +187,9 @@ export default function Reports({ currentUser }) {
         if (!active) return;
 
         const rMap = new Map();
-        (regData || []).forEach((r) => rMap.set(r.id, r));
+        (regData || []).forEach((r) => rMap.set(String(r.id), r));
         setRegistrantsMap(rMap);
+        setRegistrantsList(regData || []);
         setRawLogs(logsData || []);
       } catch (err) {
         if (!active) return;
@@ -218,59 +216,68 @@ export default function Reports({ currentUser }) {
 
   const filteredEvents = useMemo(() => {
     if (!selectedCenter) return events;
-    return events.filter((ev) => ev.center_id === selectedCenter);
+    const matching = events.filter(
+      (ev) => !ev.center_id || String(ev.center_id) === String(selectedCenter)
+    );
+    return matching.length > 0 ? matching : events;
   }, [events, selectedCenter]);
 
   const processedRows = useMemo(() => {
     const authorizedLogs = (rawLogs || []).filter((log) => {
-      if (currentUser?.role === "coordinator") {
+      if (isCoordinator) {
         const hasAccess =
-          allowedCenterIds.has(log.center_id) ||
-          allowedEventIds.has(log.event_id);
+          (log.center_id && allowedCenterIds.has(String(log.center_id))) ||
+          (log.event_id && allowedEventIds.has(String(log.event_id)));
         if (!hasAccess) return false;
       }
-      if (selectedCenter && log.center_id !== selectedCenter) return false;
-      if (selectedEvent && log.event_id !== selectedEvent) return false;
+      if (selectedCenter && String(log.center_id) !== String(selectedCenter)) {
+        return false;
+      }
+      if (selectedEvent && String(log.event_id) !== String(selectedEvent)) {
+        return false;
+      }
       return true;
     });
 
-    // logs आधीच marked_at ascending नुसार आहेत; Daily First-Entry साठी प्रत्येक दिवस + व्यक्ती + सेंटर/इव्हेंटची पहिलीच नोंद ठेवतो
     const firstEntrySeen = new Set();
     const baseList = [];
 
     for (const log of authorizedLogs) {
       const dateKey = getDateKeyFromTimestamp(log.marked_at);
-      const personKey = log.registrant_id || log.reg_no || log.full_name || log.id;
-      const scopeKey = `${dateKey}__${personKey}__${log.center_id || ""}__${log.event_id || ""}`;
+      const personKey =
+        log.registrant_id || log.reg_no || log.full_name || log.id;
+      const scopeKey = `${dateKey}__${personKey}__${log.center_id || ""}__${
+        log.event_id || ""
+      }`;
 
       if (dailyFirstEntryOnly) {
         if (firstEntrySeen.has(scopeKey)) continue;
         firstEntrySeen.add(scopeKey);
       }
 
-      const reg = registrantsMap.get(log.registrant_id) || {};
-      const centerObj = centersMap.get(log.center_id) || {};
-      const eventObj = eventsMap.get(log.event_id) || {};
+      const reg = registrantsMap.get(String(log.registrant_id)) || {};
+      const centerObj = centersMap.get(String(log.center_id)) || {};
+      const eventObj = eventsMap.get(String(log.event_id)) || {};
 
       const displayPhoto =
-  log.captured_photo_url || log.photo_url || reg.photo_url || reg.avatar_url || "";
+        log.captured_photo_url ||
+        log.photo_url ||
+        reg.photo_url ||
+        reg.avatar_url ||
+        "";
 
       baseList.push({
         id: log.id,
         date: dateKey,
         time: getTimeStringFromTimestamp(log.marked_at),
-        markedAt: log.marked_at,
         regNo: log.reg_no || reg.reg_no || "-",
         fullName: log.full_name || reg.full_name || "-",
         roleTitle: log.role_title || reg.role_title || reg.role || "-",
         mobile: log.mobile || reg.mobile || "-",
         centerName: centerObj.name || log.center_name || "-",
-        eventName: eventObj.name || log.event_name || "-",
+        eventName:
+          eventObj.name || eventObj.title || log.event_name || "-",
         gate: log.gate_name || log.gate || "Gate 1",
-        confidence:
-          typeof log.confidence === "number"
-            ? `${Math.round(log.confidence * 100)}%`
-            : log.confidence || "-",
         photoUrl: displayPhoto,
       });
     }
@@ -287,11 +294,10 @@ export default function Reports({ currentUser }) {
         )
       : baseList;
 
-    // UI मध्ये नवीनतम नोंद वर दिसावी म्हणून reverse करतो
     return searched.reverse();
   }, [
     rawLogs,
-    currentUser,
+    isCoordinator,
     allowedCenterIds,
     allowedEventIds,
     selectedCenter,
@@ -302,6 +308,21 @@ export default function Reports({ currentUser }) {
     eventsMap,
     searchText,
   ]);
+
+  const filteredRegisteredFaces = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return (registrantsList || []).filter((r) => {
+      if (selectedCenter && String(r.center_id) !== String(selectedCenter)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(r.full_name || "").toLowerCase().includes(q) ||
+        String(r.reg_no || "").toLowerCase().includes(q) ||
+        String(r.mobile || "").toLowerCase().includes(q)
+      );
+    });
+  }, [registrantsList, selectedCenter, searchText]);
 
   function handleExportExcel() {
     if (!processedRows.length) return;
@@ -317,7 +338,6 @@ export default function Reports({ currentUser }) {
       सेंटर: row.centerName,
       इव्हेंट: row.eventName,
       "Gate / काउंटर": row.gate,
-      अचूकता: row.confidence,
     }));
 
     const worksheet = XLSX.utils.json_to_sheet(exportData);
@@ -329,37 +349,92 @@ export default function Reports({ currentUser }) {
     XLSX.writeFile(workbook, `FaceAttend_Report_${fileLabel}.xlsx`);
   }
 
+  function handlePrintA4Pdf() {
+    window.print();
+  }
+
   return (
     <div className="mx-auto max-w-6xl space-y-5 p-4 pb-24">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      {/* A4 Print Style */}
+      <style>{`
+        @media print {
+          @page {
+            size: A4 portrait;
+            margin: 10mm;
+          }
+          body * {
+            visibility: hidden;
+          }
+          #a4-printable-report,
+          #a4-printable-report * {
+            visibility: visible;
+          }
+          #a4-printable-report {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            box-shadow: none !important;
+            border: none !important;
+          }
+          .no-print {
+            display: none !important;
+          }
+        }
+      `}</style>
+
+      {/* Header & Actions */}
+      <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
           <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
             अटेंडन्स रिपोर्ट्स
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            {currentUser?.role === "coordinator"
-              ? "तुम्हाला मॅप केलेल्या Center / Event चेच रिपोर्ट्स व Excel एक्सपोर्ट उपलब्ध आहे."
-              : "Date Span, Monthly, Daily First-Entry आणि Excel (.xlsx) रिपोर्ट्स पहा."}
+            {isCoordinator
+              ? "तुम्हाला मॅप केलेल्या Center / Event चेच रिपोर्ट्स व Excel/PDF उपलब्ध आहे."
+              : "Date Span, Monthly, Daily First-Entry, Excel (.xlsx) आणि A4 PDF रिपोर्ट्स."}
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <span className="rounded-full bg-indigo-50 px-3.5 py-1.5 text-sm font-semibold text-indigo-700">
-            नोंदी: {processedRows.length}
-          </span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowRegisteredTab((prev) => !prev)}
+              className={`rounded-xl px-3.5 py-2 text-sm font-semibold transition ${
+                showRegisteredTab
+                  ? "bg-indigo-700 text-white"
+                  : "border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+              }`}
+            >
+              {showRegisteredTab
+                ? "अटेंडन्स रिपोर्ट पहा"
+                : `रजिस्टर केलेले चेहरे (${registrantsList.length})`}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handlePrintA4Pdf}
+            disabled={!processedRows.length && !showRegisteredTab}
+            className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            प्रिंट / A4 PDF
+          </button>
+
           <button
             type="button"
             onClick={handleExportExcel}
-            disabled={!processedRows.length}
+            disabled={!processedRows.length || showRegisteredTab}
             className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Excel (.xlsx) डाउनलोड
+            Excel (.xlsx)
           </button>
         </div>
       </div>
 
       {/* Filters Card */}
-      <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <div className="no-print space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -374,7 +449,7 @@ export default function Reports({ currentUser }) {
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             >
               <option value="">
-                {currentUser?.role === "coordinator"
+                {isCoordinator
                   ? "-- मॅप केलेले सर्व Centers --"
                   : "-- सर्व Centers --"}
               </option>
@@ -398,7 +473,7 @@ export default function Reports({ currentUser }) {
               <option value="">-- सर्व Events --</option>
               {filteredEvents.map((ev) => (
                 <option key={ev.id} value={ev.id}>
-                  {ev.name}
+                  {ev.name || ev.title || `Event ${ev.id}`}
                 </option>
               ))}
             </select>
@@ -432,52 +507,54 @@ export default function Reports({ currentUser }) {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-3">
-          {reportMode === "monthly" ? (
-            <div className="flex items-center gap-3">
-              <label className="text-xs font-semibold text-slate-700">
-                महिना निवडा:
-              </label>
-              <input
-                type="month"
-                value={selectedMonth}
-                onChange={(e) => setSelectedMonth(e.target.value)}
-                className="rounded-xl border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
-              />
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="text-xs font-semibold text-slate-700">
-                पासून:
-              </label>
-              <input
-                type="date"
-                value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
-                className="rounded-xl border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
-              />
-              <label className="text-xs font-semibold text-slate-700">
-                पर्यंत:
-              </label>
-              <input
-                type="date"
-                value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
-                className="rounded-xl border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
-              />
-            </div>
-          )}
+        {!showRegisteredTab && (
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-3">
+            {reportMode === "monthly" ? (
+              <div className="flex items-center gap-3">
+                <label className="text-xs font-semibold text-slate-700">
+                  महिना निवडा:
+                </label>
+                <input
+                  type="month"
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                  className="rounded-xl border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
+                />
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="text-xs font-semibold text-slate-700">
+                  पासून:
+                </label>
+                <input
+                  type="date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                  className="rounded-xl border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
+                />
+                <label className="text-xs font-semibold text-slate-700">
+                  पर्यंत:
+                </label>
+                <input
+                  type="date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                  className="rounded-xl border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
+                />
+              </div>
+            )}
 
-          <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-800">
-            <input
-              type="checkbox"
-              checked={dailyFirstEntryOnly}
-              onChange={(e) => setDailyFirstEntryOnly(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            Daily First-Entry (दररोजची पहिलीच नोंद दाखवा)
-          </label>
-        </div>
+            <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-800">
+              <input
+                type="checkbox"
+                checked={dailyFirstEntryOnly}
+                onChange={(e) => setDailyFirstEntryOnly(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              Daily First-Entry (दररोजची पहिलीच नोंद दाखवा)
+            </label>
+          </div>
+        )}
       </div>
 
       {errorMsg && (
@@ -486,112 +563,174 @@ export default function Reports({ currentUser }) {
         </div>
       )}
 
-      {/* Desktop Table View */}
-      <div className="hidden overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm md:block">
-        <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
-          <thead className="bg-slate-50 text-xs font-semibold uppercase text-slate-600">
-            <tr>
-              <th className="px-4 py-3">फोटो</th>
-              <th className="px-4 py-3">दिनांक / वेळ</th>
-              <th className="px-4 py-3">ID</th>
-              <th className="px-4 py-3">पूर्ण नाव</th>
-              <th className="px-4 py-3">Center</th>
-              <th className="px-4 py-3">Event</th>
-              <th className="px-4 py-3">Gate</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {loading ? (
-              <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
-                  रिपोर्ट्स लोड होत आहेत...
-                </td>
-              </tr>
-            ) : processedRows.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
-                  निवडलेल्या निकषांनुसार कोणतीही अटेंडन्स नोंद आढळली नाही.
-                </td>
-              </tr>
-            ) : (
-              processedRows.map((row) => (
-                <tr key={row.id} className="hover:bg-slate-50/70">
-                  <td className="px-4 py-2.5">
-                    {row.photoUrl ? (
-                      <img
-                        src={row.photoUrl}
-                        alt={row.fullName}
-                        className="h-10 w-10 rounded-full object-cover ring-1 ring-slate-200"
-                      />
-                    ) : (
-                      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-500">
-                        {row.fullName.slice(0, 1)}
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <div className="font-medium text-slate-900">{row.date}</div>
-                    <div className="text-xs text-slate-500">{row.time}</div>
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-xs text-slate-700">
-                    {row.regNo}
-                  </td>
-                  <td className="px-4 py-2.5 font-semibold text-slate-900">
-                    {row.fullName}
-                  </td>
-                  <td className="px-4 py-2.5 text-slate-700">{row.centerName}</td>
-                  <td className="px-4 py-2.5 text-slate-700">{row.eventName}</td>
-                  <td className="px-4 py-2.5 text-xs text-slate-600">{row.gate}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+      {/* Printable A4 Section */}
+      <div id="a4-printable-report">
+        {isSuperAdmin && showRegisteredTab ? (
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-lg font-bold text-slate-900">
+                नोंदणीकृत चेहरे (Registered Faces): {filteredRegisteredFaces.length}
+              </h2>
+            </div>
 
-      {/* Mobile Card View */}
-      <div className="space-y-3 md:hidden">
-        {loading ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-            रिपोर्ट्स लोड होत आहेत...
-          </div>
-        ) : processedRows.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-            कोणतीही अटेंडन्स नोंद आढळली नाही.
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold uppercase text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3">फोटो</th>
+                    <th className="px-4 py-3">ID</th>
+                    <th className="px-4 py-3">पूर्ण नाव</th>
+                    <th className="px-4 py-3">पद / रोल</th>
+                    <th className="px-4 py-3">मोबाईल</th>
+                    <th className="px-4 py-3">Center</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredRegisteredFaces.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={6}
+                        className="px-4 py-8 text-center text-slate-500"
+                      >
+                        कोणतेही रजिस्टर केलेले चेहरे आढळले नाहीत.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredRegisteredFaces.map((reg) => {
+                      const cObj = centersMap.get(String(reg.center_id)) || {};
+                      const photo = reg.photo_url || reg.avatar_url || "";
+                      return (
+                        <tr key={reg.id} className="hover:bg-slate-50/70">
+                          <td className="px-4 py-2.5">
+                            {photo ? (
+                              <img
+                                src={photo}
+                                alt={reg.full_name}
+                                className="h-10 w-10 rounded-full object-cover ring-1 ring-slate-200"
+                              />
+                            ) : (
+                              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-600">
+                                {(reg.full_name || "?").slice(0, 1)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs text-slate-700">
+                            {reg.reg_no || "-"}
+                          </td>
+                          <td className="px-4 py-2.5 font-semibold text-slate-900">
+                            {reg.full_name || "-"}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-700">
+                            {reg.role_title || reg.role || "-"}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-700">
+                            {reg.mobile || "-"}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-700">
+                            {cObj.name || "-"}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         ) : (
-          processedRows.map((row) => (
-            <div
-              key={row.id}
-              className="flex items-center gap-3.5 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm"
-            >
-              {row.photoUrl ? (
-                <img
-                  src={row.photoUrl}
-                  alt={row.fullName}
-                  className="h-12 w-12 shrink-0 rounded-full object-cover ring-1 ring-slate-200"
-                />
-              ) : (
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-slate-100 text-sm font-bold text-slate-600">
-                  {row.fullName.slice(0, 1)}
-                </div>
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="truncate font-semibold text-slate-900">
-                  {row.fullName}{" "}
-                  <span className="font-mono text-xs font-normal text-slate-500">
-                    ({row.regNo})
-                  </span>
-                </div>
-                <div className="truncate text-xs text-slate-600">
-                  {row.centerName} • {row.eventName}
-                </div>
-                <div className="mt-0.5 text-xs text-slate-500">
-                  {row.date} • {row.time} • {row.gate}
-                </div>
-              </div>
+          <>
+            <div className="mb-3 flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600 shadow-sm">
+              <span>
+                कालावधी:{" "}
+                <strong>
+                  {reportMode === "monthly"
+                    ? selectedMonth
+                    : `${fromDate} ते ${toDate}`}
+                </strong>{" "}
+                {dailyFirstEntryOnly ? "(Daily First-Entry)" : "(सर्व नोंदी)"}
+              </span>
+              <span className="font-semibold text-slate-900">
+                एकूण नोंदी: {processedRows.length}
+              </span>
             </div>
-          ))
+
+            {/* Desktop Table View */}
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold uppercase text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3">फोटो</th>
+                    <th className="px-4 py-3">दिनांक / वेळ</th>
+                    <th className="px-4 py-3">ID</th>
+                    <th className="px-4 py-3">पूर्ण नाव</th>
+                    <th className="px-4 py-3">Center</th>
+                    <th className="px-4 py-3">Event</th>
+                    <th className="px-4 py-3">Gate</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loading ? (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        className="px-4 py-8 text-center text-slate-500"
+                      >
+                        रिपोर्ट्स लोड होत आहेत...
+                      </td>
+                    </tr>
+                  ) : processedRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        className="px-4 py-8 text-center text-slate-500"
+                      >
+                        निवडलेल्या निकषांनुसार कोणतीही अटेंडन्स नोंद आढळली नाही.
+                      </td>
+                    </tr>
+                  ) : (
+                    processedRows.map((row) => (
+                      <tr key={row.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5">
+                          {row.photoUrl ? (
+                            <img
+                              src={row.photoUrl}
+                              alt={row.fullName}
+                              className="h-10 w-10 rounded-full object-cover ring-1 ring-slate-200"
+                            />
+                          ) : (
+                            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-500">
+                              {row.fullName.slice(0, 1)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium text-slate-900">
+                            {row.date}
+                          </div>
+                          <div className="text-xs text-slate-500">{row.time}</div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-xs text-slate-700">
+                          {row.regNo}
+                        </td>
+                        <td className="px-4 py-2.5 font-semibold text-slate-900">
+                          {row.fullName}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">
+                          {row.centerName}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">
+                          {row.eventName}
+                        </td>
+                        <td className="px-4 py-2.5 text-xs text-slate-600">
+                          {row.gate}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </div>
