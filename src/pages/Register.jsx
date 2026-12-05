@@ -374,13 +374,13 @@ export default function Register({ currentUser }) {
       >
         <div>
           <label className="mb-1 block text-sm font-semibold text-slate-800">
-            रजिस्ट्रेशन नंबर / ID *
+            रजिस्ट्रेशन नंबर / Learner ID *
           </label>
           <input
             type="text"
             value={regNo}
             onChange={(e) => setRegNo(e.target.value)}
-            placeholder="उदा. STU-1024"
+            placeholder="उदा. STU-1024/MH260687654"
             className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
           />
         </div>
@@ -408,9 +408,9 @@ export default function Register({ currentUser }) {
               onChange={(e) => setRoleTitle(e.target.value)}
               className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             >
-              <option value="Student">Student</option>
-              <option value="Staff">Staff</option>
+              <option value="Student">Student</option>              
               <option value="Faculty">Faculty</option>
+              <option value="Staff">Staff</option>
               <option value="Guest">Guest</option>
             </select>
           </div>
